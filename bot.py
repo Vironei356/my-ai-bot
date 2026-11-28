@@ -6,7 +6,7 @@ import asyncio
 from datetime import datetime, timezone
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
-from aiogram.filters import CommandStart, Command
+from aiogram.filters import CommandStart, Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -19,14 +19,12 @@ from aiogram.types import (
 )
 from openai import AsyncOpenAI
 
-# Попытка импорта библиотеки CryptoBot
 try:
     from aiocryptopay import AioCryptoPay, Networks
     HAS_CRYPTO = True
 except ImportError:
     HAS_CRYPTO = False
 
-# 1. ЧТЕНИЕ ПЕРЕМЕННЫХ ОКРУЖЕНИЯ
 TELEGRAM_TOKEN = os.getenv("BOT_TOKEN")
 OPENAI_KEY = os.getenv("OPENAI_API_KEY")
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.proxyapi.ru/openai/v1")
@@ -41,11 +39,8 @@ if not OPENAI_KEY:
 bot = Bot(token=TELEGRAM_TOKEN)
 dp = Dispatcher()
 ai_client = AsyncOpenAI(api_key=OPENAI_KEY, base_url=OPENAI_BASE_URL)
-
-# Объявляем переменную crypto, инициализируем внутри main()
 crypto = None
 
-# 2. БАЗА ДАННЫХ
 DB_PATH = "bot_users.db"
 
 def init_db():
@@ -54,7 +49,8 @@ def init_db():
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
                 balance INTEGER NOT NULL DEFAULT 10,
-                total_spent INTEGER NOT NULL DEFAULT 0
+                total_spent INTEGER NOT NULL DEFAULT 0,
+                referrer_id INTEGER DEFAULT NULL
             )
         """)
         conn.execute("""
@@ -66,9 +62,18 @@ def init_db():
             )
         """)
 
-def register_user(user_id: int):
+def register_user(user_id: int, referrer_id: int = None) -> bool:
     with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("INSERT OR IGNORE INTO users (user_id, balance, total_spent) VALUES (?, 10, 0)", (user_id,))
+        cursor = conn.cursor()
+        cursor.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))
+        exists = cursor.fetchone()
+        if not exists:
+            cursor.execute(
+                "INSERT INTO users (user_id, balance, total_spent, referrer_id) VALUES (?, 10, 0, ?)",
+                (user_id, referrer_id)
+            )
+            return True
+        return False
 
 def get_balance(user_id: int):
     with sqlite3.connect(DB_PATH) as conn:
@@ -97,6 +102,11 @@ def add_balance(user_id: int, amount: int):
         conn.execute("INSERT OR IGNORE INTO users (user_id, balance, total_spent) VALUES (?, 10, 0)", (user_id,))
         conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user_id))
 
+def get_referrals_count(user_id: int) -> int:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT COUNT(*) FROM users WHERE referrer_id = ?", (user_id,)).fetchone()
+    return row[0] if row else 0
+
 def is_payment_processed(payment_id: str) -> bool:
     with sqlite3.connect(DB_PATH) as conn:
         row = conn.execute("SELECT 1 FROM processed_payments WHERE payment_id = ?", (payment_id,)).fetchone()
@@ -121,16 +131,16 @@ def get_all_users():
 
 init_db()
 
-# 3. КЛАВИАТУРА МЕНЮ
+# Нижняя клавиатура
 main_menu_keyboard = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="💳 Баланс"), KeyboardButton(text="💰 Пополнить баланс")],
-        [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="ℹ️ Помощь / Тарифы")]
+        [KeyboardButton(text="🎁 Пригласить друга"), KeyboardButton(text="👤 Мой профиль")],
+        [KeyboardButton(text="ℹ️ Помощь / Тарифы")]
     ],
     resize_keyboard=True
 )
 
-# 4. ТАРИФНЫЕ ПАКЕТЫ
 PACKAGES = {
     "pack_35":  {"requests": 35,  "stars": 25,  "usdt": 0.35, "label": "35 запросов"},
     "pack_80":  {"requests": 80,  "stars": 50,  "usdt": 0.70, "label": "80 запросов"},
@@ -139,34 +149,37 @@ PACKAGES = {
 }
 
 def get_buy_keyboard():
-    buttons = [
+    return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⭐ Оплата Telegram Stars", callback_data="buy_menu_stars")],
         [InlineKeyboardButton(text="💎 Оплата CryptoBot (USDT / TON)", callback_data="buy_menu_crypto")],
         [InlineKeyboardButton(text="❌ Закрыть", callback_data="close_menu")]
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+    ])
 
 def get_stars_keyboard():
-    buttons = [
+    return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⭐ 25 Stars  ➔  35 запросов", callback_data="stars_pack_35")],
         [InlineKeyboardButton(text="⭐ 50 Stars  ➔  80 запросов", callback_data="stars_pack_80")],
         [InlineKeyboardButton(text="⭐ 100 Stars ➔ 180 запросов", callback_data="stars_pack_180")],
         [InlineKeyboardButton(text="⭐ 250 Stars ➔ 500 запросов", callback_data="stars_pack_500")],
-        [InlineKeyboardButton(text="🔙 Назад к способам оплаты", callback_data="buy_menu_main")]
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="buy_menu_main")]
+    ])
 
 def get_crypto_keyboard():
-    buttons = [
+    return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💎 0.35 USDT ➔ 35 запросов", callback_data="crypto_pack_35")],
         [InlineKeyboardButton(text="💎 0.70 USDT ➔ 80 запросов", callback_data="crypto_pack_80")],
         [InlineKeyboardButton(text="💎 1.40 USDT ➔ 180 запросов", callback_data="crypto_pack_180")],
         [InlineKeyboardButton(text="💎 3.50 USDT ➔ 500 запросов", callback_data="crypto_pack_500")],
-        [InlineKeyboardButton(text="🔙 Назад к способам оплаты", callback_data="buy_menu_main")]
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="buy_menu_main")]
+    ])
 
-# 5. СИСТЕМНЫЙ ПРОМПТ
+# Кнопки под сообщением «💳 Баланс»
+def get_balance_inline_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💰 Пополнить баланс", callback_data="buy_menu_main")],
+        [InlineKeyboardButton(text="🎁 Реферальная программа", callback_data="open_ref_program")]
+    ])
+
 def get_system_prompt():
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     return (
@@ -178,11 +191,35 @@ def get_system_prompt():
         f"Всегда отвечай вежливо и на русском языке."
     )
 
-# 6. ОБРАБОТЧИКИ КОМАНД
 @dp.message(CommandStart())
-async def start_handler(message: types.Message):
-    register_user(message.from_user.id)
-    balance = get_balance(message.from_user.id)
+async def start_handler(message: types.Message, command: CommandObject):
+    user_id = message.from_user.id
+    ref_arg = command.args
+    referrer_id = None
+    
+    if ref_arg and ref_arg.startswith("ref_"):
+        try:
+            potential_ref = int(ref_arg.replace("ref_", ""))
+            if potential_ref != user_id:
+                referrer_id = potential_ref
+        except ValueError:
+            pass
+
+    is_new = register_user(user_id, referrer_id)
+
+    if is_new and referrer_id:
+        add_balance(referrer_id, 3)
+        try:
+            await bot.send_message(
+                chat_id=referrer_id,
+                text=f"🎉 <b>По вашей ссылке зарегистрировался новый пользователь!</b>\n"
+                     f"Вам начислено <b>+3 бесплатных запроса</b> к балансу 🎁",
+                parse_mode="HTML"
+            )
+        except Exception:
+            pass
+
+    balance = get_balance(user_id)
     await message.answer(
         f"Привет, {message.from_user.first_name}! Я умный AI-бот на базе ChatGPT 🤖\n\n"
         f"🎁 Вам начислено <b>10 бесплатных пробных запросов</b>!\n"
@@ -191,21 +228,73 @@ async def start_handler(message: types.Message):
         f"• Текстовый вопрос: <b>1 запрос</b>\n"
         f"• Голосовое сообщение: <b>2 запроса</b>\n"
         f"• Анализ фото / скриншота: <b>3 запроса</b>\n\n"
-        f"Используйте кнопки меню внизу 👇",
+        f"Используйте кнопки меню внизу для управления 👇",
         reply_markup=main_menu_keyboard,
         parse_mode="HTML"
     )
 
+# 1. ОБРАБОТКА КНОПКИ «💳 Баланс» (с инлайн-кнопками под сообщением)
 @dp.message(F.text == "💳 Баланс")
 @dp.message(Command("balance"))
 async def balance_handler(message: types.Message):
     balance = get_balance(message.from_user.id)
+    ref_count = get_referrals_count(message.from_user.id)
     await message.answer(
-        f"💳 <b>Ваш текущий баланс:</b>\n\n"
-        f"⚡ Доступно: <b>{balance}</b> запросов к AI\n\n"
-        f"Нажмите кнопку ниже для пополнения 👇",
+        f"💳 <b>Ваш баланс:</b>\n\n"
+        f"⚡ Доступно: <b>{balance}</b> запросов к AI\n"
+        f"👥 Приглашено друзей: <b>{ref_count}</b> чел.\n\n"
+        f"Выберите действие ниже 👇",
+        reply_markup=get_balance_inline_keyboard(),
+        parse_mode="HTML"
+    )
+
+# Открытие реферальной программы через инлайн-кнопку
+@dp.callback_query(F.data == "open_ref_program")
+async def cb_open_ref(callback: types.CallbackQuery):
+    bot_info = await bot.get_me()
+    ref_link = f"https://t.me/{bot_info.username}?start=ref_{callback.from_user.id}"
+    ref_count = get_referrals_count(callback.from_user.id)
+    
+    await callback.message.edit_text(
+        f"🎁 <b>Реферальная программа</b>\n\n"
+        f"Приглашайте друзей и получайте <b>+3 бесплатных запроса</b> за каждого человека!\n\n"
+        f"🔗 <b>Ваша ссылка:</b>\n<code>{ref_link}</code>\n\n"
+        f"👥 Вы пригласили: <b>{ref_count}</b> чел.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💰 Пополнить баланс", callback_data="buy_menu_main")]
+            [InlineKeyboardButton(text="🚀 Поделиться с другом", url=f"https://t.me/share/url?url={ref_link}&text=Попробуй%20крутого%20AI-бота%20в%20Telegram!")],
+            [InlineKeyboardButton(text="🔙 Назад к балансу", callback_data="back_to_balance")]
+        ]),
+        parse_mode="HTML"
+    )
+
+@dp.callback_query(F.data == "back_to_balance")
+async def cb_back_balance(callback: types.CallbackQuery):
+    balance = get_balance(callback.from_user.id)
+    ref_count = get_referrals_count(callback.from_user.id)
+    await callback.message.edit_text(
+        f"💳 <b>Ваш баланс:</b>\n\n"
+        f"⚡ Доступно: <b>{balance}</b> запросов к AI\n"
+        f"👥 Приглашено друзей: <b>{ref_count}</b> чел.\n\n"
+        f"Выберите действие ниже 👇",
+        reply_markup=get_balance_inline_keyboard(),
+        parse_mode="HTML"
+    )
+
+# Кнопка «🎁 Пригласить друга» в нижнем меню
+@dp.message(F.text == "🎁 Пригласить друга")
+@dp.message(Command("ref"))
+async def ref_handler(message: types.Message):
+    bot_info = await bot.get_me()
+    ref_link = f"https://t.me/{bot_info.username}?start=ref_{message.from_user.id}"
+    ref_count = get_referrals_count(message.from_user.id)
+    
+    await message.answer(
+        f"🎁 <b>Реферальная программа</b>\n\n"
+        f"Приглашайте друзей и получайте <b>+3 бесплатных запроса</b> за каждого человека!\n\n"
+        f"🔗 <b>Ваша ссылка:</b>\n<code>{ref_link}</code>\n\n"
+        f"👥 Вы уже пригласили: <b>{ref_count}</b> чел.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🚀 Поделиться с другом", url=f"https://t.me/share/url?url={ref_link}&text=Попробуй%20крутого%20AI-бота%20в%20Telegram!")]
         ]),
         parse_mode="HTML"
     )
@@ -226,10 +315,12 @@ async def buy_handler(message: types.Message):
 @dp.message(Command("profile"))
 async def profile_handler(message: types.Message):
     balance = get_balance(message.from_user.id)
+    ref_count = get_referrals_count(message.from_user.id)
     await message.answer(
         f"👤 <b>Ваш профиль:</b>\n\n"
         f"🆔 Telegram ID: <code>{message.from_user.id}</code>\n"
-        f"⚡ Доступно запросов: <b>{balance}</b>\n\n"
+        f"⚡ Доступно запросов: <b>{balance}</b>\n"
+        f"👥 Приглашено друзей: <b>{ref_count}</b>\n\n"
         f"Чтобы докупить запросы, нажмите кнопку ниже:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💰 Пополнить баланс", callback_data="buy_menu_main")]
@@ -248,11 +339,12 @@ async def help_handler(message: types.Message):
         "• 35 запросов = 25 ⭐ Stars или 0.35 USDT\n"
         "• 80 запросов = 50 ⭐ Stars или 0.70 USDT\n"
         "• 180 запросов = 100 ⭐ Stars или 1.40 USDT\n"
-        "• 500 запросов = 250 ⭐ Stars или 3.50 USDT",
+        "• 500 запросов = 250 ⭐ Stars или 3.50 USDT\n\n"
+        "🎁 <i>Приглашайте друзей по своей ссылке и получайте по +3 запроса бесплатно!</i>",
         parse_mode="HTML"
     )
 
-# 7. ИНЛАЙН МЕНЮ
+# Меню оплаты
 @dp.callback_query(F.data == "buy_menu_main")
 async def cb_buy_main(callback: types.CallbackQuery):
     balance = get_balance(callback.from_user.id)
@@ -276,7 +368,7 @@ async def cb_buy_stars(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "buy_menu_crypto")
 async def cb_buy_crypto(callback: types.CallbackQuery):
     if not crypto:
-        await callback.answer("Оплата CryptoBot временно не настроена (проверьте переменную CRYPTO_PAY_TOKEN в Render).", show_alert=True)
+        await callback.answer("Оплата CryptoBot временно не настроена.", show_alert=True)
         return
     await callback.message.edit_text(
         "💎 <b>Покупка через CryptoBot (USDT / TON)</b>\n\n"
@@ -289,7 +381,7 @@ async def cb_buy_crypto(callback: types.CallbackQuery):
 async def cb_close(callback: types.CallbackQuery):
     await callback.message.delete()
 
-# 8. TELEGRAM STARS
+# Telegram Stars
 @dp.callback_query(F.data.startswith("stars_"))
 async def process_stars_order(callback: types.CallbackQuery):
     pack_key = callback.data.replace("stars_", "")
@@ -333,7 +425,7 @@ async def process_successful_payment(message: types.Message):
                 parse_mode="HTML"
             )
 
-# 9. CRYPTOBOT
+# CryptoBot
 @dp.callback_query(F.data.startswith("crypto_"))
 async def process_crypto_order(callback: types.CallbackQuery):
     if not crypto:
@@ -362,15 +454,15 @@ async def process_crypto_order(callback: types.CallbackQuery):
         await callback.message.edit_text(
             f"💎 <b>Счёт на оплату сформирован!</b>\n\n"
             f"Пакет: <b>{pack['requests']} запросов</b>\n"
-            f"Сумма: <b>{pack['usdt']} USDT</b> (в CryptoBot можно оплатить и монетой TON)\n\n"
+            f"Сумма: <b>{pack['usdt']} USDT</b>\n\n"
             f"1. Нажмите кнопку оплаты ниже и подтвердите перевод.\n"
             f"2. После подтверждения нажмите «Проверить оплату».",
             reply_markup=pay_kb,
             parse_mode="HTML"
         )
     except Exception as e:
-        print(f"Ошибка создания CryptoBot инвойса: {e}")
-        await callback.answer("Ошибка при создании счета CryptoBot. Попробуйте позже.", show_alert=True)
+        print(f"Ошибка инвойса: {e}")
+        await callback.answer("Ошибка при создании счета CryptoBot.", show_alert=True)
 
 @dp.callback_query(F.data.startswith("checkpay_"))
 async def check_crypto_payment(callback: types.CallbackQuery):
@@ -395,14 +487,14 @@ async def check_crypto_payment(callback: types.CallbackQuery):
                     parse_mode="HTML"
                 )
             else:
-                await callback.answer("Этот счёт уже был зачислен ранее!", show_alert=True)
+                await callback.answer("Этот счёт уже был зачислен!", show_alert=True)
         else:
-            await callback.answer("⏳ Оплата ещё не поступила. Попробуйте через несколько секунд после перевода.", show_alert=True)
+            await callback.answer("⏳ Оплата ещё не поступила. Попробуйте через пару секунд.", show_alert=True)
     except Exception as e:
-        print(f"Ошибка проверки инвойса: {e}")
-        await callback.answer("Не удалось проверить счет. Попробуйте через минуту.", show_alert=True)
+        print(f"Ошибка проверки: {e}")
+        await callback.answer("Не удалось проверить счет.", show_alert=True)
 
-# 10. АДМИНКА (/admin)
+# Админ-панель
 admin_keyboard = InlineKeyboardMarkup(inline_keyboard=[
     [InlineKeyboardButton(text="📊 Статистика", callback_data="admin_stats")],
     [InlineKeyboardButton(text="📢 Рассылка", callback_data="admin_broadcast")],
@@ -455,7 +547,7 @@ async def process_broadcast(message: types.Message, state: FSMContext):
             pass
     await status_msg.edit_text(f"✅ Рассылка завершена!\nДоставлено: {sent_count} из {len(users)}")
 
-# 11. МЕДИА И ТЕКСТ С БАЛАНСОМ
+# Обработка медиа и текста
 def check_and_notify_balance(user_id: int, cost: int) -> bool:
     return spend_balance(user_id, cost)
 
@@ -468,7 +560,7 @@ async def photo_handler(message: types.Message):
             f"❌ <b>Недостаточно запросов на балансе!</b>\n\n"
             f"Для анализа фото требуется: <b>3 запроса</b>\n"
             f"У вас осталось: <b>{bal}</b>\n\n"
-            f"Нажмите кнопку ниже, чтобы пополнить баланс:",
+            f"Пополните баланс или пригласите друга (кнопка «🎁 Пригласить друга»):",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="💰 Пополнить баланс", callback_data="buy_menu_main")]
             ]),
@@ -515,7 +607,7 @@ async def voice_handler(message: types.Message):
             f"❌ <b>Недостаточно запросов на балансе!</b>\n\n"
             f"Для голосового сообщения требуется: <b>2 запроса</b>\n"
             f"У вас осталось: <b>{bal}</b>\n\n"
-            f"Нажмите кнопку ниже для пополнения:",
+            f"Пополните баланс или пригласите друга за +3 запроса:",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="💰 Пополнить баланс", callback_data="buy_menu_main")]
             ]),
@@ -550,9 +642,7 @@ async def voice_handler(message: types.Message):
         )
         rem_bal = get_balance(message.from_user.id)
         await message.answer(
-            f"🗣 <b>Вы спросили:</b>\n<i>«{user_text}»</i>\n\n"
-            f"🤖 <b>Ответ:</b>\n{response.choices[0].message.content}\n\n"
-            f"<i>(Списано 2 запроса. Остаток: {rem_bal})</i>",
+            f"🗣 <b>Вы спросили:</b>\n<i>«{user_text}»</i>\n\n🤖 <b>Ответ:</b>\n{response.choices[0].message.content}\n\n<i>(Списано 2 запроса. Остаток: {rem_bal})</i>",
             parse_mode="HTML"
         )
     except Exception as e:
@@ -572,7 +662,7 @@ async def text_handler(message: types.Message):
         await message.answer(
             f"❌ <b>Ваши запросы закончились!</b>\n\n"
             f"Текущий баланс: <b>{bal}</b> запросов.\n"
-            f"Нажмите кнопку <b>«💰 Пополнить баланс»</b> внизу, чтобы докупить запросы:",
+            f"Нажмите кнопку <b>«🎁 Пригласить друга»</b> для получения +3 бесплатных запросов или пополните баланс:",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="💰 Пополнить баланс", callback_data="buy_menu_main")]
             ]),
@@ -597,13 +687,12 @@ async def text_handler(message: types.Message):
         add_balance(message.from_user.id, cost)
         await message.answer("Ошибка связи с нейросетью. Запрос возвращен на баланс.")
 
-# 12. ГЛАВНЫЙ ЗАПУСК С ПРАВИЛЬНЫМ EVENT LOOP
+# Запуск сервиса 24/7
 async def health_check(request: web.Request):
     return web.Response(text="Bot is running!")
 
 async def main():
     global crypto
-    # Инициализация CryptoBot происходит строго здесь, внутри запущенного цикла событий
     if HAS_CRYPTO and CRYPTO_TOKEN:
         crypto = AioCryptoPay(token=CRYPTO_TOKEN, network=Networks.MAIN_NET)
 
