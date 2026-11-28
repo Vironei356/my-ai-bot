@@ -42,9 +42,8 @@ bot = Bot(token=TELEGRAM_TOKEN)
 dp = Dispatcher()
 ai_client = AsyncOpenAI(api_key=OPENAI_KEY, base_url=OPENAI_BASE_URL)
 
+# Объявляем переменную crypto, инициализируем внутри main()
 crypto = None
-if HAS_CRYPTO and CRYPTO_TOKEN:
-    crypto = AioCryptoPay(token=CRYPTO_TOKEN, network=Networks.MAIN_NET)
 
 # 2. БАЗА ДАННЫХ
 DB_PATH = "bot_users.db"
@@ -122,7 +121,7 @@ def get_all_users():
 
 init_db()
 
-# 3. КЛАВИАТУРА МЕНЮ ВНИЗУ ЭКРАНА С ОТДЕЛЬНОЙ КНОПКОЙ «💳 Баланс»
+# 3. КЛАВИАТУРА МЕНЮ
 main_menu_keyboard = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="💳 Баланс"), KeyboardButton(text="💰 Пополнить баланс")],
@@ -179,7 +178,7 @@ def get_system_prompt():
         f"Всегда отвечай вежливо и на русском языке."
     )
 
-# 6. КОМАНДЫ И ОБРАБОТКА НИЖНИХ КНОПОК МЕНЮ
+# 6. ОБРАБОТЧИКИ КОМАНД
 @dp.message(CommandStart())
 async def start_handler(message: types.Message):
     register_user(message.from_user.id)
@@ -192,12 +191,11 @@ async def start_handler(message: types.Message):
         f"• Текстовый вопрос: <b>1 запрос</b>\n"
         f"• Голосовое сообщение: <b>2 запроса</b>\n"
         f"• Анализ фото / скриншота: <b>3 запроса</b>\n\n"
-        f"Используйте кнопки меню внизу для просмотра баланса и пополнения 👇",
+        f"Используйте кнопки меню внизу 👇",
         reply_markup=main_menu_keyboard,
         parse_mode="HTML"
     )
 
-# Обработка отдельной кнопки «💳 Баланс» или команды /balance
 @dp.message(F.text == "💳 Баланс")
 @dp.message(Command("balance"))
 async def balance_handler(message: types.Message):
@@ -205,14 +203,13 @@ async def balance_handler(message: types.Message):
     await message.answer(
         f"💳 <b>Ваш текущий баланс:</b>\n\n"
         f"⚡ Доступно: <b>{balance}</b> запросов к AI\n\n"
-        f"Нажмите кнопку ниже, если хотите пополнить счёт 👇",
+        f"Нажмите кнопку ниже для пополнения 👇",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💰 Пополнить баланс", callback_data="buy_menu_main")]
         ]),
         parse_mode="HTML"
     )
 
-# Обработка кнопки «💰 Пополнить баланс» или команды /buy
 @dp.message(F.text == "💰 Пополнить баланс")
 @dp.message(Command("buy"))
 async def buy_handler(message: types.Message):
@@ -225,7 +222,6 @@ async def buy_handler(message: types.Message):
         parse_mode="HTML"
     )
 
-# Обработка кнопки «👤 Мой профиль» или команды /profile
 @dp.message(F.text == "👤 Мой профиль")
 @dp.message(Command("profile"))
 async def profile_handler(message: types.Message):
@@ -241,7 +237,6 @@ async def profile_handler(message: types.Message):
         parse_mode="HTML"
     )
 
-# Обработка кнопки «ℹ️ Помощь / Тарифы»
 @dp.message(F.text == "ℹ️ Помощь / Тарифы")
 async def help_handler(message: types.Message):
     await message.answer(
@@ -257,7 +252,7 @@ async def help_handler(message: types.Message):
         parse_mode="HTML"
     )
 
-# 7. ОБРАБОТКА ИНЛАЙН-МЕНЮ ОПЛАТЫ
+# 7. ИНЛАЙН МЕНЮ
 @dp.callback_query(F.data == "buy_menu_main")
 async def cb_buy_main(callback: types.CallbackQuery):
     balance = get_balance(callback.from_user.id)
@@ -281,7 +276,7 @@ async def cb_buy_stars(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "buy_menu_crypto")
 async def cb_buy_crypto(callback: types.CallbackQuery):
     if not crypto:
-        await callback.answer("Оплата CryptoBot временно не настроена (проверьте токен в Render).", show_alert=True)
+        await callback.answer("Оплата CryptoBot временно не настроена (проверьте переменную CRYPTO_PAY_TOKEN в Render).", show_alert=True)
         return
     await callback.message.edit_text(
         "💎 <b>Покупка через CryptoBot (USDT / TON)</b>\n\n"
@@ -294,7 +289,7 @@ async def cb_buy_crypto(callback: types.CallbackQuery):
 async def cb_close(callback: types.CallbackQuery):
     await callback.message.delete()
 
-# 8. ОПЛАТА ЧЕРЕЗ TELEGRAM STARS
+# 8. TELEGRAM STARS
 @dp.callback_query(F.data.startswith("stars_"))
 async def process_stars_order(callback: types.CallbackQuery):
     pack_key = callback.data.replace("stars_", "")
@@ -308,7 +303,7 @@ async def process_stars_order(callback: types.CallbackQuery):
         title=f"Пакет {pack['requests']} запросов",
         description=f"Пополнение баланса AI-бота на {pack['requests']} запросов",
         prices=prices,
-        provider_token="",  # Для Stars всегда пустая строка
+        provider_token="",
         payload=f"stars_{callback.from_user.id}_{pack['requests']}_{pack_key}",
         currency="XTR"
     )
@@ -338,7 +333,7 @@ async def process_successful_payment(message: types.Message):
                 parse_mode="HTML"
             )
 
-# 9. ОПЛАТА ЧЕРЕЗ CRYPTOBOT
+# 9. CRYPTOBOT
 @dp.callback_query(F.data.startswith("crypto_"))
 async def process_crypto_order(callback: types.CallbackQuery):
     if not crypto:
@@ -407,7 +402,7 @@ async def check_crypto_payment(callback: types.CallbackQuery):
         print(f"Ошибка проверки инвойса: {e}")
         await callback.answer("Не удалось проверить счет. Попробуйте через минуту.", show_alert=True)
 
-# 10. АДМИН-ПАНЕЛЬ (/admin)
+# 10. АДМИНКА (/admin)
 admin_keyboard = InlineKeyboardMarkup(inline_keyboard=[
     [InlineKeyboardButton(text="📊 Статистика", callback_data="admin_stats")],
     [InlineKeyboardButton(text="📢 Рассылка", callback_data="admin_broadcast")],
@@ -460,14 +455,10 @@ async def process_broadcast(message: types.Message, state: FSMContext):
             pass
     await status_msg.edit_text(f"✅ Рассылка завершена!\nДоставлено: {sent_count} из {len(users)}")
 
-# 11. ОБРАБОТКА МЕДИА С ПРОВЕРКОЙ БАЛАНСА
-
+# 11. МЕДИА И ТЕКСТ С БАЛАНСОМ
 def check_and_notify_balance(user_id: int, cost: int) -> bool:
-    if spend_balance(user_id, cost):
-        return True
-    return False
+    return spend_balance(user_id, cost)
 
-# Анализ фото (стоимость: 3 запроса)
 @dp.message(F.photo)
 async def photo_handler(message: types.Message):
     cost = 3
@@ -515,7 +506,6 @@ async def photo_handler(message: types.Message):
         add_balance(message.from_user.id, cost)
         await message.answer("Произошла ошибка при анализе изображения. Запросы возвращены.")
 
-# Голосовые сообщения (стоимость: 2 запроса)
 @dp.message(F.voice)
 async def voice_handler(message: types.Message):
     cost = 2
@@ -570,7 +560,6 @@ async def voice_handler(message: types.Message):
         add_balance(message.from_user.id, cost)
         await message.answer("Ошибка при обработке голосового сообщения. Запросы возвращены.")
 
-# Текстовые сообщения (стоимость: 1 запрос)
 @dp.message(F.text)
 async def text_handler(message: types.Message):
     user_text = message.text.strip()
@@ -608,11 +597,16 @@ async def text_handler(message: types.Message):
         add_balance(message.from_user.id, cost)
         await message.answer("Ошибка связи с нейросетью. Запрос возвращен на баланс.")
 
-# 12. ВЕБ-СЕРВЕР 24/7
+# 12. ГЛАВНЫЙ ЗАПУСК С ПРАВИЛЬНЫМ EVENT LOOP
 async def health_check(request: web.Request):
     return web.Response(text="Bot is running!")
 
 async def main():
+    global crypto
+    # Инициализация CryptoBot происходит строго здесь, внутри запущенного цикла событий
+    if HAS_CRYPTO and CRYPTO_TOKEN:
+        crypto = AioCryptoPay(token=CRYPTO_TOKEN, network=Networks.MAIN_NET)
+
     app = web.Application()
     app.router.add_get("/", health_check)
 
