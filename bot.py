@@ -2,194 +2,215 @@ import os
 import io
 import sqlite3
 import asyncio
+
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart, Command
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from openai import AsyncOpenAI
+
 
 TELEGRAM_TOKEN = os.getenv("BOT_TOKEN")
 OPENAI_KEY = os.getenv("OPENAI_API_KEY")
-BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.proxyapi.ru/openai/v1")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+OPENAI_BASE_URL = os.getenv(
+    "OPENAI_BASE_URL",
+    "https://api.proxyapi.ru/openai/v1"
+)
+
+if not TELEGRAM_TOKEN:
+    raise RuntimeError("На Render не задана переменная BOT_TOKEN")
+if not OPENAI_KEY:
+    raise RuntimeError("На Render не задана переменная OPENAI_API_KEY")
+
 
 bot = Bot(token=TELEGRAM_TOKEN)
 dp = Dispatcher()
-ai_client = AsyncOpenAI(api_key=OPENAI_KEY, base_url=BASE_URL)
+ai_client = AsyncOpenAI(
+    api_key=OPENAI_KEY,
+    base_url=OPENAI_BASE_URL
+)
+
+DB_PATH = "bot_users.db"
+
 
 def init_db():
-    conn = sqlite3.connect("bot_users.db")
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            user_id INTEGER PRIMARY KEY,
-            total_requests INTEGER DEFAULT 0
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                total_requests INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+
+
+def register_user(user_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO users (user_id) VALUES (?)",
+            (user_id,)
         )
-    """)
-    conn.commit()
-    conn.close()
 
-def add_user(user_id):
-    conn = sqlite3.connect("bot_users.db")
-    cursor = conn.cursor()
-    cursor.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
-    cursor.execute("UPDATE users SET total_requests = total_requests + 1 WHERE user_id = ?", (user_id,))
-    conn.commit()
-    conn.close()
 
-def get_stats():
-    conn = sqlite3.connect("bot_users.db")
-    cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*), SUM(total_requests) FROM users")
-    users_count, requests_count = cursor.fetchone()
-    conn.close()
-    return users_count or 0, requests_count or 0
+def add_request(user_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO users (user_id) VALUES (?)",
+            (user_id,)
+        )
+        conn.execute(
+            "UPDATE users SET total_requests = total_requests + 1 "
+            "WHERE user_id = ?",
+            (user_id,)
+        )
 
-def get_all_users():
-    conn = sqlite3.connect("bot_users.db")
-    cursor = conn.cursor()
-    cursor.execute("SELECT user_id FROM users")
-    rows = cursor.fetchall()
-    conn.close()
-    return [r[0] for r in rows]
+
+def get_user_requests(user_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT total_requests FROM users WHERE user_id = ?",
+            (user_id,)
+        ).fetchone()
+    return row[0] if row else None
+
 
 init_db()
 
-admin_keyboard = InlineKeyboardMarkup(
-    inline_keyboard=[
-        [InlineKeyboardButton(text="📊 Статистика", callback_data="admin_stats")],
-        [InlineKeyboardButton(text="📢 Сделать рассылку", callback_data="admin_broadcast")],
-        [InlineKeyboardButton(text="❌ Закрыть", callback_data="admin_close")]
-    ]
-)
-
-class BroadcastState(StatesGroup):
-    waiting_for_text = State()
-
-@dp.message(Command("admin"))
-async def admin_cmd(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        return
-    await message.answer(
-        "👑 <b>Панель администратора</b>\n\nВыберите действие в меню ниже:",
-        reply_markup=admin_keyboard,
-        parse_mode="HTML"
-    )
-
-@dp.callback_query(F.data == "admin_stats")
-async def stats_callback(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        return
-    users_count, req_count = get_stats()
-    await callback.message.edit_text(
-        f"📊 <b>Статистика бота:</b>\n\n"
-        f"👥 Всего пользователей: <b>{users_count}</b>\n"
-        f"💬 Обработано запросов к ИИ: <b>{req_count}</b>",
-        reply_markup=admin_keyboard,
-        parse_mode="HTML"
-    )
-
-@dp.callback_query(F.data == "admin_broadcast")
-async def broadcast_callback(callback: types.CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
-        return
-    await state.set_state(BroadcastState.waiting_for_text)
-    await callback.message.answer("✏️ Напишите текст сообщения для рассылки всем пользователям:")
-
-@dp.message(BroadcastState.waiting_for_text)
-async def process_broadcast(message: types.Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-    await state.clear()
-    users = get_all_users()
-    sent_count = 0
-    status_msg = await message.answer(f"⏳ Начинаю рассылку для {len(users)} чел...")
-    for uid in users:
-        try:
-            await bot.send_message(chat_id=uid, text=message.text)
-            sent_count += 1
-            await asyncio.sleep(0.05)
-        except Exception:
-            pass
-    await status_msg.edit_text(f"✅ Рассылка завершена!\nДоставлено: {sent_count} из {len(users)}")
-
-@dp.callback_query(F.data == "admin_close")
-async def close_callback(callback: types.CallbackQuery):
-    if callback.from_user.id == ADMIN_ID:
-        await callback.message.delete()
 
 @dp.message(CommandStart())
-async def start_cmd(message: types.Message):
-    add_user(message.from_user.id)
+async def start_handler(message: types.Message):
+    register_user(message.from_user.id)
     await message.answer(
-        "Привет! Я бот с искусственным интеллектом ChatGPT 🤖\n\n"
-        "Напишите мне любой вопрос или отправьте голосовое сообщение! 🎙"
+        "Привет! Я AI-бот 🤖\n\n"
+        "Напишите вопрос текстом или отправьте голосовое сообщение."
     )
+
+
+@dp.message(Command("profile"))
+async def profile_handler(message: types.Message):
+    requests_count = get_user_requests(message.from_user.id)
+
+    if requests_count is None:
+        register_user(message.from_user.id)
+        requests_count = 0
+
+    await message.answer(
+        "👤 Ваш профиль\n\n"
+        f"🆔 Telegram ID: {message.from_user.id}\n"
+        f"💬 Запросов к ИИ: {requests_count}"
+    )
+
 
 @dp.message(F.voice)
 async def voice_handler(message: types.Message):
-    add_user(message.from_user.id)
-    await message.bot.send_chat_action(chat_id=message.chat.id, action="typing")
+    await message.bot.send_chat_action(
+        chat_id=message.chat.id,
+        action="typing"
+    )
+
     try:
-        file = await bot.get_file(message.voice.file_id)
-        file_bytes = io.BytesIO()
-        await bot.download_file(file.file_path, destination=file_bytes)
+        telegram_file = await bot.get_file(message.voice.file_id)
+        audio_data = io.BytesIO()
+        await bot.download_file(
+            telegram_file.file_path,
+            destination=audio_data
+        )
+        audio_data.seek(0)
+
         transcription = await ai_client.audio.transcriptions.create(
             model="whisper-1",
-            file=("voice.ogg", file_bytes.getvalue(), "audio/ogg")
+            file=("voice.ogg", audio_data.getvalue(), "audio/ogg")
         )
-        user_text = transcription.text
+        user_text = transcription.text.strip()
+
+        if not user_text:
+            await message.answer("Не удалось распознать речь. Попробуйте записать ещё раз.")
+            return
+
         response = await ai_client.chat.completions.create(
             model="gpt-4o-mini",
             messages=[
-                {"role": "system", "content": "Ты полезный и вежливый AI-ассистент."},
+                {
+                    "role": "system",
+                    "content": "Ты полезный и вежливый AI-ассистент. Отвечай на русском, если пользователь пишет по-русски."
+                },
                 {"role": "user", "content": user_text}
             ],
             max_tokens=800
         )
+
         answer = response.choices[0].message.content
+        if not answer:
+            answer = "Не удалось получить текстовый ответ. Попробуйте ещё раз."
+
+        add_request(message.from_user.id)
         await message.answer(
-            f"🗣 <b>Вы спросили:</b>\n<i>«{user_text}»</i>\n\n🤖 <b>Ответ:</b>\n{answer}",
-            parse_mode="HTML"
+            f"🗣 Вы сказали: «{user_text}»\n\n🤖 Ответ:\n{answer}"
         )
+
     except Exception as e:
-        await message.answer("Не удалось обработать голосовое. Попробуйте еще раз.")
-        print(f"Ошибка: {e}")
+        print(f"Ошибка обработки голосового: {e}")
+        await message.answer(
+            "Не получилось обработать голосовое сообщение. "
+            "Проверьте логи Render или попробуйте отправить текстом."
+        )
+
 
 @dp.message(F.text)
 async def text_handler(message: types.Message):
-    add_user(message.from_user.id)
-    await message.bot.send_chat_action(chat_id=message.chat.id, action="typing")
+    user_text = message.text.strip()
+
+    if not user_text:
+        return
+
+    await message.bot.send_chat_action(
+        chat_id=message.chat.id,
+        action="typing"
+    )
+
     try:
         response = await ai_client.chat.completions.create(
             model="gpt-4o-mini",
             messages=[
-                {"role": "system", "content": "Ты полезный и вежливый AI-ассистент."},
-                {"role": "user", "content": message.text}
+                {
+                    "role": "system",
+                    "content": "Ты полезный и вежливый AI-ассистент. Отвечай на русском, если пользователь пишет по-русски."
+                },
+                {"role": "user", "content": user_text}
             ],
             max_tokens=800
         )
-        answer = response.choices[0].message.content
-        await message.answer(answer)
-    except Exception as e:
-        await message.answer("Произошла ошибка при ответе нейросети. Попробуйте позже.")
-        print(f"Ошибка: {e}")
 
-async def handle_ping(request):
+        answer = response.choices[0].message.content
+        if not answer:
+            answer = "Не удалось получить ответ. Попробуйте задать вопрос иначе."
+
+        add_request(message.from_user.id)
+        await message.answer(answer)
+
+    except Exception as e:
+        print(f"Ошибка запроса к нейросети: {e}")
+        await message.answer(
+            "Не удалось получить ответ от нейросети. Попробуйте позже."
+        )
+
+
+async def health_check(request: web.Request):
     return web.Response(text="Bot is running!")
+
 
 async def main():
     app = web.Application()
-    app.router.add_get("/", handle_ping)
+    app.router.add_get("/", health_check)
+
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.getenv("PORT", 8080))
+
+    port = int(os.getenv("PORT", "8080"))
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
-    print("Бот успешно запущен!")
+
+    print("Бот запущен")
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
