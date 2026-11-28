@@ -1,10 +1,9 @@
 import os
 import io
 import base64
-import sqlite3
 import asyncio
 from datetime import datetime, timezone
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart, Command, CommandObject
@@ -17,12 +16,21 @@ from aiogram.types import (
 )
 from openai import AsyncOpenAI
 
+try:
+    import asyncpg
+    HAS_ASYNCPG = True
+except ImportError:
+    HAS_ASYNCPG = False
+
+import sqlite3
+
 # 1. ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ
 TELEGRAM_TOKEN = os.getenv("BOT_TOKEN")
 OPENAI_KEY = os.getenv("OPENAI_API_KEY")
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.proxyapi.ru/openai/v1")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-DB_PATH = os.getenv("DB_PATH", "bot_users.db")
+DATABASE_URL = os.getenv("DATABASE_URL")
+SQLITE_PATH = "bot_users.db"
 
 if not TELEGRAM_TOKEN or not OPENAI_KEY:
     raise RuntimeError("Не заданы переменные BOT_TOKEN или OPENAI_API_KEY в Render")
@@ -31,9 +39,43 @@ bot = Bot(token=TELEGRAM_TOKEN)
 dp = Dispatcher()
 ai_client = AsyncOpenAI(api_key=OPENAI_KEY, base_url=OPENAI_BASE_URL)
 
-# 2. БАЗА ДАННЫХ
-def init_db():
-    with sqlite3.connect(DB_PATH) as conn:
+pg_pool = None
+
+# 2. УНИВЕРСАЛЬНАЯ РАБОТА С БАЗОЙ (NEON POSTGRESQL + РЕЗЕРВНЫЙ SQLITE)
+async def init_db():
+    global pg_pool
+    if DATABASE_URL and HAS_ASYNCPG:
+        try:
+            # Очищаем строку для asyncpg от лишних параметров, если они есть
+            db_url = DATABASE_URL
+            if "channel_binding=" in db_url:
+                db_url = db_url.replace("&channel_binding=require", "").replace("channel_binding=require&", "").replace("channel_binding=require", "")
+            
+            pg_pool = await asyncpg.create_pool(dsn=db_url, ssl="require", min_size=1, max_size=10)
+            async with pg_pool.acquire() as conn:
+                await conn.execute("""
+                    CREATE TABLE IF NOT EXISTS users (
+                        user_id BIGINT PRIMARY KEY,
+                        balance INT NOT NULL DEFAULT 10,
+                        total_spent INT NOT NULL DEFAULT 0,
+                        referrer_id BIGINT,
+                        lang VARCHAR(10) NOT NULL DEFAULT 'ru'
+                    );
+                """)
+                await conn.execute("""
+                    CREATE TABLE IF NOT EXISTS processed_payments (
+                        payment_id TEXT PRIMARY KEY,
+                        user_id BIGINT NOT NULL,
+                        requests_added INT NOT NULL
+                    );
+                """)
+            print("✅ Успешно подключено к облачной базе данных Neon (PostgreSQL)!")
+            return
+        except Exception as e:
+            print(f"⚠️ Ошибка подключения к Neon: {e}. Переключаюсь на локальную базу.")
+
+    # Резервный SQLite, если Neon временно недоступен
+    with sqlite3.connect(SQLITE_PATH) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
@@ -43,14 +85,6 @@ def init_db():
                 lang TEXT NOT NULL DEFAULT 'ru'
             )
         """)
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
-        for name, definition in (
-            ("referrer_id", "INTEGER"),
-            ("lang", "TEXT NOT NULL DEFAULT 'ru'"),
-            ("total_spent", "INTEGER NOT NULL DEFAULT 0"),
-        ):
-            if name not in cols:
-                conn.execute(f"ALTER TABLE users ADD COLUMN {name} {definition}")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS processed_payments (
                 payment_id TEXT PRIMARY KEY,
@@ -58,77 +92,151 @@ def init_db():
                 requests_added INTEGER NOT NULL
             )
         """)
+    print("✅ Работаем с локальной базой данных.")
 
-def register_user(user_id: int, referrer_id: int | None = None) -> bool:
-    """Создаёт пользователя. 10 пробных запросов даются ТОЛЬКО при первом запуске."""
-    with sqlite3.connect(DB_PATH) as conn:
-        if conn.execute("SELECT 1 FROM users WHERE user_id = ?", (user_id,)).fetchone():
-            return False
-        if referrer_id == user_id:
-            referrer_id = None
-        conn.execute(
-            "INSERT INTO users (user_id, balance, total_spent, referrer_id, lang) VALUES (?, 10, 0, ?, 'ru')",
-            (user_id, referrer_id)
-        )
-        return True
+async def register_user(user_id: int, referrer_id: int | None = None) -> bool:
+    if pg_pool:
+        async with pg_pool.acquire() as conn:
+            exists = await conn.fetchval("SELECT 1 FROM users WHERE user_id = $1", user_id)
+            if exists:
+                return False
+            if referrer_id == user_id:
+                referrer_id = None
+            await conn.execute(
+                "INSERT INTO users (user_id, balance, total_spent, referrer_id, lang) VALUES ($1, 10, 0, $2, 'ru')",
+                user_id, referrer_id
+            )
+            return True
+    else:
+        with sqlite3.connect(SQLITE_PATH) as conn:
+            if conn.execute("SELECT 1 FROM users WHERE user_id = ?", (user_id,)).fetchone():
+                return False
+            if referrer_id == user_id:
+                referrer_id = None
+            conn.execute(
+                "INSERT INTO users (user_id, balance, total_spent, referrer_id, lang) VALUES (?, 10, 0, ?, 'ru')",
+                (user_id, referrer_id)
+            )
+            return True
 
-def get_user_lang(user_id: int) -> str:
-    with sqlite3.connect(DB_PATH) as conn:
-        row = conn.execute("SELECT lang FROM users WHERE user_id = ?", (user_id,)).fetchone()
-    return row[0] if row and row[0] in ("ru", "en") else "ru"
+async def get_user_lang(user_id: int) -> str:
+    if pg_pool:
+        async with pg_pool.acquire() as conn:
+            val = await conn.fetchval("SELECT lang FROM users WHERE user_id = $1", user_id)
+            return val if val in ("ru", "en") else "ru"
+    else:
+        with sqlite3.connect(SQLITE_PATH) as conn:
+            row = conn.execute("SELECT lang FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            return row[0] if row and row[0] in ("ru", "en") else "ru"
 
-def set_user_lang(user_id: int, lang: str):
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("UPDATE users SET lang = ? WHERE user_id = ?", (lang, user_id))
+async def set_user_lang(user_id: int, lang: str):
+    if pg_pool:
+        async with pg_pool.acquire() as conn:
+            await conn.execute("UPDATE users SET lang = $1 WHERE user_id = $2", lang, user_id)
+    else:
+        with sqlite3.connect(SQLITE_PATH) as conn:
+            conn.execute("UPDATE users SET lang = ? WHERE user_id = ?", (lang, user_id))
 
-def get_balance(user_id: int) -> int:
-    with sqlite3.connect(DB_PATH) as conn:
-        row = conn.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,)).fetchone()
-    if row is None:
-        register_user(user_id)
-        return 10
-    return row[0]
+async def get_balance(user_id: int) -> int:
+    if pg_pool:
+        async with pg_pool.acquire() as conn:
+            val = await conn.fetchval("SELECT balance FROM users WHERE user_id = $1", user_id)
+            if val is None:
+                await register_user(user_id)
+                return 10
+            return val
+    else:
+        with sqlite3.connect(SQLITE_PATH) as conn:
+            row = conn.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            if row is None:
+                await register_user(user_id)
+                return 10
+            return row[0]
 
-def spend_balance(user_id: int, amount: int) -> bool:
-    with sqlite3.connect(DB_PATH) as conn:
-        cur = conn.execute(
-            "UPDATE users SET balance = balance - ?, total_spent = total_spent + ? WHERE user_id = ? AND balance >= ?",
-            (amount, amount, user_id, amount)
-        )
-        return cur.rowcount == 1
+async def spend_balance(user_id: int, amount: int) -> bool:
+    if pg_pool:
+        async with pg_pool.acquire() as conn:
+            res = await conn.execute(
+                "UPDATE users SET balance = balance - $1, total_spent = total_spent + $1 WHERE user_id = $2 AND balance >= $1",
+                amount, user_id
+            )
+            return res == "UPDATE 1"
+    else:
+        with sqlite3.connect(SQLITE_PATH) as conn:
+            cur = conn.execute(
+                "UPDATE users SET balance = balance - ?, total_spent = total_spent + ? WHERE user_id = ? AND balance >= ?",
+                (amount, amount, user_id, amount)
+            )
+            return cur.rowcount == 1
 
-def add_balance(user_id: int, amount: int):
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, 10)", (user_id,))
-        conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user_id))
+async def add_balance(user_id: int, amount: int):
+    if pg_pool:
+        async with pg_pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO users (user_id, balance, total_spent, lang) VALUES ($1, $2, 0, 'ru')
+                ON CONFLICT (user_id) DO UPDATE SET balance = users.balance + $2
+                """,
+                user_id, amount
+            )
+    else:
+        with sqlite3.connect(SQLITE_PATH) as conn:
+            conn.execute("INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, 10)", (user_id,))
+            conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user_id))
 
-def get_referrals_count(user_id: int) -> int:
-    with sqlite3.connect(DB_PATH) as conn:
-        row = conn.execute("SELECT COUNT(*) FROM users WHERE referrer_id = ?", (user_id,)).fetchone()
-    return row[0] if row else 0
+async def get_referrals_count(user_id: int) -> int:
+    if pg_pool:
+        async with pg_pool.acquire() as conn:
+            val = await conn.fetchval("SELECT COUNT(*) FROM users WHERE referrer_id = $1", user_id)
+            return val or 0
+    else:
+        with sqlite3.connect(SQLITE_PATH) as conn:
+            row = conn.execute("SELECT COUNT(*) FROM users WHERE referrer_id = ?", (user_id,)).fetchone()
+            return row[0] if row else 0
 
-def get_all_users():
-    with sqlite3.connect(DB_PATH) as conn:
-        return [r[0] for r in conn.execute("SELECT user_id FROM users").fetchall()]
+async def get_all_users():
+    if pg_pool:
+        async with pg_pool.acquire() as conn:
+            rows = await conn.fetch("SELECT user_id FROM users")
+            return [r["user_id"] for r in rows]
+    else:
+        with sqlite3.connect(SQLITE_PATH) as conn:
+            return [r[0] for r in conn.execute("SELECT user_id FROM users").fetchall()]
 
-def credit_payment_once(payment_id: str, user_id: int, amount: int) -> bool:
-    with sqlite3.connect(DB_PATH) as conn:
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO processed_payments (payment_id, user_id, requests_added) VALUES (?, ?, ?)",
-            (payment_id, user_id, amount)
-        )
-        if cur.rowcount != 1:
-            return False
-        conn.execute("INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, 10)", (user_id,))
-        conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user_id))
-        return True
+async def credit_payment_once(payment_id: str, user_id: int, amount: int) -> bool:
+    if pg_pool:
+        async with pg_pool.acquire() as conn:
+            try:
+                await conn.execute(
+                    "INSERT INTO processed_payments (payment_id, user_id, requests_added) VALUES ($1, $2, $3)",
+                    payment_id, user_id, amount
+                )
+                await add_balance(user_id, amount)
+                return True
+            except asyncpg.UniqueViolationError:
+                return False
+    else:
+        with sqlite3.connect(SQLITE_PATH) as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO processed_payments (payment_id, user_id, requests_added) VALUES (?, ?, ?)",
+                (payment_id, user_id, amount)
+            )
+            if cur.rowcount != 1:
+                return False
+            conn.execute("INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, 10)", (user_id,))
+            conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user_id))
+            return True
 
-def get_stats():
-    with sqlite3.connect(DB_PATH) as conn:
-        users, spent = conn.execute("SELECT COUNT(*), COALESCE(SUM(total_spent), 0) FROM users").fetchone()
-    return users, spent
-
-init_db()
+async def get_stats():
+    if pg_pool:
+        async with pg_pool.acquire() as conn:
+            users = await conn.fetchval("SELECT COUNT(*) FROM users") or 0
+            spent = await conn.fetchval("SELECT COALESCE(SUM(total_spent), 0) FROM users") or 0
+            return users, spent
+    else:
+        with sqlite3.connect(SQLITE_PATH) as conn:
+            users, spent = conn.execute("SELECT COUNT(*), COALESCE(SUM(total_spent), 0) FROM users").fetchone()
+            return users, spent
 
 # 3. ТЕКСТЫ И ЛОКАЛИЗАЦИЯ
 TEXT = {
@@ -228,7 +336,6 @@ TEXT = {
     }
 }
 
-# 4. ТАРИФЫ TELEGRAM STARS
 PACKAGES = {
     "35":  {"requests": 35,  "stars": 25,  "label_ru": "⭐ 25 Stars  ➔  35 запросов",  "label_en": "⭐ 25 Stars  ➔  35 requests"},
     "80":  {"requests": 80,  "stars": 50,  "label_ru": "⭐ 50 Stars  ➔  80 запросов",  "label_en": "⭐ 50 Stars  ➔  80 requests"},
@@ -280,7 +387,7 @@ def system_prompt(lang: str):
         f"Always reply politely in {lang_name}."
     )
 
-# 5. ХЕНДЛЕРЫ
+# 4. ХЕНДЛЕРЫ
 @dp.message(CommandStart())
 @dp.message(F.text.in_(["🚀 Старт", "🚀 Start"]))
 async def start_handler(message: types.Message, command: CommandObject | None = None):
@@ -294,13 +401,13 @@ async def start_handler(message: types.Message, command: CommandObject | None = 
         except ValueError:
             pass
 
-    is_new = register_user(uid, referrer)
-    lang = get_user_lang(uid)
-    balance = get_balance(uid)
+    is_new = await register_user(uid, referrer)
+    lang = await get_user_lang(uid)
+    balance = await get_balance(uid)
 
     if is_new:
         if referrer:
-            add_balance(referrer, 3)
+            await add_balance(referrer, 3)
             try:
                 await bot.send_message(
                     referrer,
@@ -315,11 +422,10 @@ async def start_handler(message: types.Message, command: CommandObject | None = 
 
     await message.answer(text, reply_markup=main_keyboard(lang), parse_mode="HTML")
 
-# Смена языка
 @dp.message(Command("lang"))
 @dp.message(F.text.in_(["🌐 Язык / Language", "🌐 Language / Язык"]))
 async def language_handler(message: types.Message):
-    lang = get_user_lang(message.from_user.id)
+    lang = await get_user_lang(message.from_user.id)
     await message.answer(
         TEXT[lang]["choose_lang"],
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
@@ -332,46 +438,48 @@ async def language_handler(message: types.Message):
 @dp.callback_query(F.data.in_(["lang_ru", "lang_en"]))
 async def set_language(callback: types.CallbackQuery):
     lang = callback.data.split("_")[1]
-    register_user(callback.from_user.id)
-    set_user_lang(callback.from_user.id, lang)
+    await register_user(callback.from_user.id)
+    await set_user_lang(callback.from_user.id, lang)
     await callback.message.delete()
     await callback.message.answer(TEXT[lang]["lang_changed"], reply_markup=main_keyboard(lang), parse_mode="HTML")
     await callback.answer()
 
-# Баланс
 @dp.message(Command("balance"))
 @dp.message(F.text.in_(["💳 Баланс", "💳 Balance"]))
 async def balance_handler(message: types.Message):
     uid = message.from_user.id
-    lang = get_user_lang(uid)
+    lang = await get_user_lang(uid)
+    balance = await get_balance(uid)
+    refs = await get_referrals_count(uid)
     await message.answer(
-        TEXT[lang]["balance"].format(balance=get_balance(uid), refs=get_referrals_count(uid)),
+        TEXT[lang]["balance"].format(balance=balance, refs=refs),
         reply_markup=balance_buttons(lang),
         parse_mode="HTML"
     )
 
-# Профиль
 @dp.message(Command("profile"))
 @dp.message(F.text.in_(["👤 Мой профиль", "👤 My profile"]))
 async def profile_handler(message: types.Message):
     uid = message.from_user.id
-    lang = get_user_lang(uid)
+    lang = await get_user_lang(uid)
+    balance = await get_balance(uid)
+    refs = await get_referrals_count(uid)
     await message.answer(
-        TEXT[lang]["profile"].format(uid=uid, balance=get_balance(uid), refs=get_referrals_count(uid)),
+        TEXT[lang]["profile"].format(uid=uid, balance=balance, refs=refs),
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text=TEXT[lang]["topup_btn"], callback_data="buy_main")]
         ]),
         parse_mode="HTML"
     )
 
-# Реферальная система
 async def send_referral(target, uid: int):
-    lang = get_user_lang(uid)
+    lang = await get_user_lang(uid)
     t = TEXT[lang]
     me = await bot.get_me()
     link = f"https://t.me/{me.username}?start=ref_{uid}"
     share_url = f"https://t.me/share/url?url={quote(link)}&text={quote('Попробуй крутого AI-бота в Telegram!' if lang == 'ru' else 'Check out this smart AI bot in Telegram!')}"
-    text = t["ref"].format(link=link, refs=get_referrals_count(uid))
+    refs = await get_referrals_count(uid)
+    text = t["ref"].format(link=link, refs=refs)
     markup = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=t["share_btn"], url=share_url)],
         [InlineKeyboardButton(text=t["back_btn"], callback_data="balance_back")]
@@ -394,24 +502,25 @@ async def referral_callback(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "balance_back")
 async def balance_back(callback: types.CallbackQuery):
     uid = callback.from_user.id
-    lang = get_user_lang(uid)
+    lang = await get_user_lang(uid)
+    balance = await get_balance(uid)
+    refs = await get_referrals_count(uid)
     await callback.message.edit_text(
-        TEXT[lang]["balance"].format(balance=get_balance(uid), refs=get_referrals_count(uid)),
+        TEXT[lang]["balance"].format(balance=balance, refs=refs),
         reply_markup=balance_buttons(lang),
         parse_mode="HTML"
     )
     await callback.answer()
 
-# Пополнение баланса (Сразу Stars)
 @dp.message(Command("buy"))
 @dp.message(F.text.in_(["💰 Пополнить баланс", "💰 Top up balance"]))
 async def buy_handler(message: types.Message):
-    lang = get_user_lang(message.from_user.id)
+    lang = await get_user_lang(message.from_user.id)
     await message.answer(TEXT[lang]["choose_pack"], reply_markup=stars_packages_keyboard(lang), parse_mode="HTML")
 
 @dp.callback_query(F.data == "buy_main")
 async def buy_main(callback: types.CallbackQuery):
-    lang = get_user_lang(callback.from_user.id)
+    lang = await get_user_lang(callback.from_user.id)
     await callback.message.edit_text(TEXT[lang]["choose_pack"], reply_markup=stars_packages_keyboard(lang), parse_mode="HTML")
     await callback.answer()
 
@@ -420,7 +529,6 @@ async def close_callback(callback: types.CallbackQuery):
     await callback.message.delete()
     await callback.answer()
 
-# Оплата Telegram Stars
 @dp.callback_query(F.data.startswith("stars_"))
 async def stars_invoice(callback: types.CallbackQuery):
     key = callback.data.removeprefix("stars_")
@@ -432,7 +540,7 @@ async def stars_invoice(callback: types.CallbackQuery):
         title=f"Пакет {pack['requests']} запросов",
         description=f"Пополнение баланса AI-бота на {pack['requests']} запросов",
         payload=f"stars:{callback.from_user.id}:{pack['requests']}",
-        provider_token="",  # Для Stars всегда пустая строка
+        provider_token="",
         currency="XTR",
         prices=[LabeledPrice(label=f"{pack['requests']} запросов", amount=pack["stars"])],
     )
@@ -451,8 +559,8 @@ async def successful_payment(message: types.Message):
         if prefix != "stars" or uid != message.from_user.id:
             await message.answer("Платёж не удалось сопоставить с заказом.")
             return
-        if credit_payment_once(f"stars:{p.telegram_payment_charge_id}", uid, credits):
-            new_bal = get_balance(uid)
+        if await credit_payment_once(f"stars:{p.telegram_payment_charge_id}", uid, credits):
+            new_bal = await get_balance(uid)
             await message.answer(
                 f"🎉 <b>Оплата через Telegram Stars прошла успешно!</b>\n\n"
                 f"Вам начислено: <b>+{credits}</b> запросов.\n"
@@ -465,7 +573,34 @@ async def successful_payment(message: types.Message):
         print(f"Ошибка платежа: {exc}")
         await message.answer("Не удалось обработать платёж. Обратитесь к администратору.")
 
-# Админ-панель: статистика и рассылка
+# 5. АДМИН-КОМАНДЫ И РАССЫЛКА
+@dp.message(Command("give"))
+async def give_cmd_handler(message: types.Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID or not ADMIN_ID:
+        return
+    args = (command.args or "").split()
+    if not args:
+        await message.answer("Использование:\n`/give 50` — начислить себе 50 запросов\n`/give 123456789 50` — пользователю по ID", parse_mode="Markdown")
+        return
+    try:
+        if len(args) == 1:
+            amount = int(args[0])
+            target_id = message.from_user.id
+        else:
+            target_id = int(args[0])
+            amount = int(args[1])
+            
+        await add_balance(target_id, amount)
+        new_b = await get_balance(target_id)
+        await message.answer(f"✅ Успешно начислено <b>+{amount}</b> запросов пользователю <code>{target_id}</code>!\nБаланс в Neon: <b>{new_b}</b>", parse_mode="HTML")
+        if target_id != message.from_user.id:
+            try:
+                await bot.send_message(target_id, f"🎁 Администратор начислил вам <b>+{amount}</b> запросов!\nВаш баланс: <b>{new_b}</b>", parse_mode="HTML")
+            except Exception:
+                pass
+    except ValueError:
+        await message.answer("Укажите число цифрами. Пример: `/give 50`", parse_mode="Markdown")
+
 class BroadcastState(StatesGroup):
     waiting_for_text = State()
 
@@ -473,19 +608,19 @@ class BroadcastState(StatesGroup):
 async def admin_handler(message: types.Message):
     if message.from_user.id != ADMIN_ID or not ADMIN_ID:
         return
-    users, spent = get_stats()
+    users, spent = await get_stats()
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📊 Статистика", callback_data="admin_stats")],
         [InlineKeyboardButton(text="📢 Рассылка", callback_data="admin_broadcast")]
     ])
-    await message.answer(f"👑 <b>Панель администратора:</b>\n\n👥 Пользователей: <b>{users}</b>\n⚡ Списано запросов: <b>{spent}</b>", reply_markup=keyboard, parse_mode="HTML")
+    await message.answer(f"👑 <b>Панель администратора:</b>\n\n👥 Пользователей: <b>{users}</b>\n⚡ Списано запросов: <b>{spent}</b>\n\n💡 <i>Чтобы выдать баланс:</i> <code>/give 50</code>", reply_markup=keyboard, parse_mode="HTML")
 
 @dp.callback_query(F.data == "admin_stats")
 async def admin_stats(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID or not ADMIN_ID:
         await callback.answer()
         return
-    users, spent = get_stats()
+    users, spent = await get_stats()
     await callback.message.edit_text(f"📊 <b>Статистика бота:</b>\n\n👥 Всего пользователей: <b>{users}</b>\n⚡ Всего выполнено запросов: <b>{spent}</b>", parse_mode="HTML")
     await callback.answer()
 
@@ -513,7 +648,7 @@ async def process_broadcast(message: types.Message, state: FSMContext):
         await message.answer("Поддерживается только текстовая рассылка.")
         return
     await state.clear()
-    users = get_all_users()
+    users = await get_all_users()
     sent = 0
     status = await message.answer(f"⏳ Рассылаю для {len(users)} пользователей…")
     for uid in users:
@@ -525,13 +660,14 @@ async def process_broadcast(message: types.Message, state: FSMContext):
             pass
     await status.edit_text(f"✅ Рассылка завершена!\nДоставлено: {sent} из {len(users)}")
 
-# Обработка нейросетей
+# 6. НЕЙРОСЕТИ
 async def ask_ai(message: types.Message, user_text: str, cost: int, image_url: str | None = None):
     uid = message.from_user.id
-    lang = get_user_lang(uid)
-    if not spend_balance(uid, cost):
+    lang = await get_user_lang(uid)
+    if not await spend_balance(uid, cost):
+        bal = await get_balance(uid)
         await message.answer(
-            TEXT[lang]["no_balance"].format(cost=cost, balance=get_balance(uid)),
+            TEXT[lang]["no_balance"].format(cost=cost, balance=bal),
             reply_markup=balance_buttons(lang),
             parse_mode="HTML"
         )
@@ -547,11 +683,11 @@ async def ask_ai(message: types.Message, user_text: str, cost: int, image_url: s
             messages=[{"role": "system", "content": system_prompt(lang)}, {"role": "user", "content": content}],
             max_tokens=1000
         )
-        rem_bal = get_balance(uid)
+        rem_bal = await get_balance(uid)
         await message.answer(f"{result.choices[0].message.content}\n\n<i>(Остаток: {rem_bal} запр.)</i>", parse_mode="HTML")
     except Exception as exc:
         print(f"Ошибка AI: {exc}")
-        add_balance(uid, cost)
+        await add_balance(uid, cost)
         await message.answer(TEXT[lang]["ai_error"])
 
 @dp.message(F.photo)
@@ -570,10 +706,11 @@ async def photo_handler(message: types.Message):
 @dp.message(F.voice)
 async def voice_handler(message: types.Message):
     uid = message.from_user.id
-    lang = get_user_lang(uid)
-    if not spend_balance(uid, 2):
+    lang = await get_user_lang(uid)
+    if not await spend_balance(uid, 2):
+        bal = await get_balance(uid)
         await message.answer(
-            TEXT[lang]["no_balance"].format(cost=2, balance=get_balance(uid)),
+            TEXT[lang]["no_balance"].format(cost=2, balance=bal),
             reply_markup=balance_buttons(lang),
             parse_mode="HTML"
         )
@@ -588,7 +725,7 @@ async def voice_handler(message: types.Message):
         )
         text = transcription.text.strip()
         if not text:
-            add_balance(uid, 2)
+            await add_balance(uid, 2)
             await message.answer(TEXT[lang]["ai_error"])
             return
         result = await ai_client.chat.completions.create(
@@ -596,14 +733,14 @@ async def voice_handler(message: types.Message):
             messages=[{"role": "system", "content": system_prompt(lang)}, {"role": "user", "content": text}],
             max_tokens=1000
         )
-        rem_bal = get_balance(uid)
+        rem_bal = await get_balance(uid)
         await message.answer(
             f"🗣 <b>Вы спросили:</b>\n<i>«{text}»</i>\n\n🤖 <b>Ответ:</b>\n{result.choices[0].message.content}\n\n<i>(Списано 2 запр. Остаток: {rem_bal})</i>",
             parse_mode="HTML"
         )
     except Exception as exc:
         print(f"Ошибка голоса: {exc}")
-        add_balance(uid, 2)
+        await add_balance(uid, 2)
         await message.answer(TEXT[lang]["ai_error"])
 
 @dp.message(F.text)
@@ -623,13 +760,16 @@ async def text_handler(message: types.Message):
 
 @dp.message(F.text.in_(["ℹ️ Помощь / Тарифы", "ℹ️ Help / Pricing"]))
 async def help_handler(message: types.Message):
-    await message.answer(TEXT[get_user_lang(message.from_user.id)]["help"], parse_mode="HTML")
+    lang = await get_user_lang(message.from_user.id)
+    await message.answer(TEXT[lang]["help"], parse_mode="HTML")
 
-# Веб-сервер 24/7 для Render
+# 7. ЗАПУСК ВЕБ-СЕРВЕРА И БОТА
 async def health(request: web.Request):
     return web.Response(text="Bot is running!")
 
 async def main():
+    await init_db()
+
     app = web.Application()
     app.router.add_get("/", health)
     runner = web.AppRunner(app)
@@ -640,4 +780,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
