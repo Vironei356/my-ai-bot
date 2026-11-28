@@ -2,8 +2,9 @@ import os
 import io
 import base64
 import asyncio
+import sqlite3
 from datetime import datetime, timezone
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart, Command, CommandObject
@@ -22,8 +23,6 @@ try:
 except ImportError:
     HAS_ASYNCPG = False
 
-import sqlite3
-
 # 1. ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ
 TELEGRAM_TOKEN = os.getenv("BOT_TOKEN")
 OPENAI_KEY = os.getenv("OPENAI_API_KEY")
@@ -41,12 +40,11 @@ ai_client = AsyncOpenAI(api_key=OPENAI_KEY, base_url=OPENAI_BASE_URL)
 
 pg_pool = None
 
-# 2. УНИВЕРСАЛЬНАЯ РАБОТА С БАЗОЙ (NEON POSTGRESQL + РЕЗЕРВНЫЙ SQLITE)
+# 2. РАБОТА С БАЗОЙ (NEON POSTGRESQL + РЕЗЕРВНЫЙ SQLITE)
 async def init_db():
     global pg_pool
     if DATABASE_URL and HAS_ASYNCPG:
         try:
-            # Очищаем строку для asyncpg от лишних параметров, если они есть
             db_url = DATABASE_URL
             if "channel_binding=" in db_url:
                 db_url = db_url.replace("&channel_binding=require", "").replace("channel_binding=require&", "").replace("channel_binding=require", "")
@@ -74,7 +72,6 @@ async def init_db():
         except Exception as e:
             print(f"⚠️ Ошибка подключения к Neon: {e}. Переключаюсь на локальную базу.")
 
-    # Резервный SQLite, если Neon временно недоступен
     with sqlite3.connect(SQLITE_PATH) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS users (
@@ -472,6 +469,13 @@ async def profile_handler(message: types.Message):
         parse_mode="HTML"
     )
 
+# Обработчик помощи и тарифов (понимает все варианты написания и команду /help)
+@dp.message(Command("help"))
+@dp.message(F.text.func(lambda text: bool(text and ("помощь" in text.lower() or "тариф" in text.lower() or "help" in text.lower() or "pricing" in text.lower()))))
+async def help_handler(message: types.Message):
+    lang = await get_user_lang(message.from_user.id)
+    await message.answer(TEXT[lang]["help"], parse_mode="HTML")
+
 async def send_referral(target, uid: int):
     lang = await get_user_lang(uid)
     t = TEXT[lang]
@@ -573,14 +577,15 @@ async def successful_payment(message: types.Message):
         print(f"Ошибка платежа: {exc}")
         await message.answer("Не удалось обработать платёж. Обратитесь к администратору.")
 
-# 5. АДМИН-КОМАНДЫ И РАССЫЛКА
+# 5. СЕКРЕТНАЯ КОМАНДА /give (ТОЛЬКО ДЛЯ ВАС)
 @dp.message(Command("give"))
 async def give_cmd_handler(message: types.Message, command: CommandObject):
     if message.from_user.id != ADMIN_ID or not ADMIN_ID:
         return
+        
     args = (command.args or "").split()
     if not args:
-        await message.answer("Использование:\n`/give 50` — начислить себе 50 запросов\n`/give 123456789 50` — пользователю по ID", parse_mode="Markdown")
+        await message.answer("Использование:\n`/give 50` — начислить себе любое число\n`/give 123456789 50` — начислить пользователю по ID", parse_mode="Markdown")
         return
     try:
         if len(args) == 1:
@@ -758,12 +763,7 @@ async def text_handler(message: types.Message):
         return
     await ask_ai(message, text, 1)
 
-@dp.message(F.text.in_(["ℹ️ Помощь / Тарифы", "ℹ️ Help / Pricing"]))
-async def help_handler(message: types.Message):
-    lang = await get_user_lang(message.from_user.id)
-    await message.answer(TEXT[lang]["help"], parse_mode="HTML")
-
-# 7. ЗАПУСК ВЕБ-СЕРВЕРА И БОТА
+# 7. ВЕБ-СЕРВЕР ДЛЯ RENDER (24/7)
 async def health(request: web.Request):
     return web.Response(text="Bot is running!")
 
