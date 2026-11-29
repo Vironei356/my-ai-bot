@@ -45,10 +45,11 @@ async def init_db():
     global pg_pool
     if DATABASE_URL and HAS_ASYNCPG:
         try:
+            # Очищаем строку для asyncpg от лишних параметров pooler'а, если они есть
             db_url = DATABASE_URL
-            if "channel_binding=" in db_url:
-                db_url = db_url.replace("&channel_binding=require", "").replace("channel_binding=require&", "").replace("channel_binding=require", "")
-            
+            for remove_part in ("&channel_binding=require", "channel_binding=require&", "channel_binding=require"):
+                db_url = db_url.replace(remove_part, "")
+
             pg_pool = await asyncpg.create_pool(dsn=db_url, ssl="require", min_size=1, max_size=10)
             async with pg_pool.acquire() as conn:
                 await conn.execute("""
@@ -72,6 +73,7 @@ async def init_db():
         except Exception as e:
             print(f"⚠️ Ошибка подключения к Neon: {e}. Переключаюсь на локальную базу.")
 
+    # Резервный SQLite
     with sqlite3.connect(SQLITE_PATH) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS users (
@@ -469,7 +471,7 @@ async def profile_handler(message: types.Message):
         parse_mode="HTML"
     )
 
-# Обработчик помощи и тарифов (понимает все варианты написания и команду /help)
+# Помощь и Тарифы (работает и на кнопку, и на текст, и на /help)
 @dp.message(Command("help"))
 @dp.message(F.text.func(lambda text: bool(text and ("помощь" in text.lower() or "тариф" in text.lower() or "help" in text.lower() or "pricing" in text.lower()))))
 async def help_handler(message: types.Message):
@@ -577,12 +579,12 @@ async def successful_payment(message: types.Message):
         print(f"Ошибка платежа: {exc}")
         await message.answer("Не удалось обработать платёж. Обратитесь к администратору.")
 
-# 5. СЕКРЕТНАЯ КОМАНДА /give (ТОЛЬКО ДЛЯ ВАС)
+# 5. СЕКРЕТНАЯ КОМАНДА /give (ТОЛЬКО ДЛЯ ВАС, ЛЮБОЕ ЧИСЛО)
 @dp.message(Command("give"))
 async def give_cmd_handler(message: types.Message, command: CommandObject):
     if message.from_user.id != ADMIN_ID or not ADMIN_ID:
         return
-        
+
     args = (command.args or "").split()
     if not args:
         await message.answer("Использование:\n`/give 50` — начислить себе любое число\n`/give 123456789 50` — начислить пользователю по ID", parse_mode="Markdown")
@@ -594,10 +596,10 @@ async def give_cmd_handler(message: types.Message, command: CommandObject):
         else:
             target_id = int(args[0])
             amount = int(args[1])
-            
+
         await add_balance(target_id, amount)
         new_b = await get_balance(target_id)
-        await message.answer(f"✅ Успешно начислено <b>+{amount}</b> запросов пользователю <code>{target_id}</code>!\nБаланс в Neon: <b>{new_b}</b>", parse_mode="HTML")
+        await message.answer(f"✅ Успешно начислено <b>+{amount}</b> запросов пользователю <code>{target_id}</code>!\nБаланс: <b>{new_b}</b>", parse_mode="HTML")
         if target_id != message.from_user.id:
             try:
                 await bot.send_message(target_id, f"🎁 Администратор начислил вам <b>+{amount}</b> запросов!\nВаш баланс: <b>{new_b}</b>", parse_mode="HTML")
